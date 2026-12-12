@@ -1,5 +1,6 @@
 """Local FastAPI server: holds the Gemini key and turns transcript chunks into notes."""
 import base64
+import json
 import os
 import re
 from pathlib import Path
@@ -138,3 +139,63 @@ def save_pdf(r: PdfRequest):
     except (OSError, ValueError) as e:
         raise HTTPException(500, f"Could not save the PDF: {e}")
     return {"path": str(path)}
+
+
+# ---------- sync between computers, through the Drive folder ----------
+ID_RE = re.compile(r"^[\w-]{5,20}$")
+
+
+def sync_dir() -> Path:
+    folder = os.getenv("DRIVE_FOLDER", "").strip().strip('"')
+    if not folder:
+        raise HTTPException(500, "DRIVE_FOLDER is missing in server/.env (see .env.example).")
+    d = Path(folder) / "_data"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise HTTPException(500, f"Cannot use DRIVE_FOLDER: {e}")
+    return d
+
+
+def check_id(video_id: str) -> None:
+    if not ID_RE.match(video_id):
+        raise HTTPException(400, "Bad video id")
+
+
+class SyncBody(BaseModel):
+    version: int
+    data: dict
+
+
+@app.get("/sync")
+def sync_list():
+    out = {}
+    for f in sync_dir().glob("*.version"):
+        try:
+            out[f.stem] = int(f.read_text().strip())
+        except ValueError:
+            pass
+    return out
+
+
+@app.get("/sync/{video_id}")
+def sync_get(video_id: str):
+    check_id(video_id)
+    f = sync_dir() / f"{video_id}.json"
+    if not f.exists():
+        raise HTTPException(404, "Not found")
+    return json.loads(f.read_text(encoding="utf-8"))
+
+
+@app.put("/sync/{video_id}")
+def sync_put(video_id: str, body: SyncBody):
+    check_id(video_id)
+    d = sync_dir()
+    tmp = d / f"{video_id}.json.tmp"
+    try:
+        tmp.write_text(json.dumps(body.data), encoding="utf-8")
+        tmp.replace(d / f"{video_id}.json")
+        (d / f"{video_id}.version").write_text(str(body.version))
+    except OSError as e:
+        raise HTTPException(500, f"Could not write to the Drive folder: {e}")
+    return {"ok": True}
